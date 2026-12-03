@@ -35,6 +35,7 @@ pub mod experimental;
 mod focus;
 mod geometry;
 mod layout;
+mod pass_skip;
 mod stack;
 mod ui_node;
 
@@ -47,6 +48,7 @@ pub use interaction_states::{
 };
 pub use layout::*;
 pub use measurement::*;
+pub use pass_skip::{PassCounts, UiPassSkips};
 pub use ui_node::*;
 pub use ui_transform::*;
 pub use widget::TextNodeFlags;
@@ -150,6 +152,7 @@ impl Plugin for UiPlugin {
         app.init_resource::<UiSurface>()
             .init_resource::<UiScale>()
             .init_resource::<UiStack>()
+            .init_resource::<UiPassSkips>()
             .register_required_components::<
                 bevy_text::EditableText,
                 widget::EditableTextContentSizeState,

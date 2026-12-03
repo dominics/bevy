@@ -2,6 +2,7 @@
 
 use crate::{
     experimental::{UiChildren, UiRootNodes},
+    pass_skip::{ChangedUiChildren, Membership, UiPassSkips},
     GlobalZIndex, ZIndex,
 };
 use bevy_derive::{Deref, DerefMut};
@@ -49,6 +50,9 @@ pub(crate) struct StackRoot {
 /// Create a list of `StackRoot`s from parentless entities and entities with a `GlobalZIndex` component.
 /// Then build the `UiStack` from a walk of the existing layout trees starting from each stack root,
 /// filtering branches by `Without<GlobalZIndex>`so that we don't revisit nodes.
+///
+/// Returns early, leaving the same state as a full run would, on a frame where
+/// none of its inputs changed since it last ran; see [`UiPassSkips`].
 pub fn ui_stack_system(
     mut cache: Local<Vec<(Entity, i32)>>,
     mut stack_roots: Local<Vec<(Entity, StackRoot)>>,
@@ -62,9 +66,76 @@ pub fn ui_stack_system(
         With<ComputedStackIndex>,
     >,
     ui_children: UiChildren,
-    zindex_query: Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
-    mut update_query: Query<&mut ComputedStackIndex>,
+    zindex_query: ZIndexQuery,
+    mut update_query: Query<(Entity, &mut ComputedStackIndex)>,
+    (mut pass_skips, mut last_membership, changed_children_query): (
+        Option<ResMut<UiPassSkips>>,
+        Local<Option<u64>>,
+        ChangedUiChildren,
+    ),
+    #[cfg(feature = "ghost_nodes")] (added_ghost_nodes, mut removed_ghost_nodes): (
+        Query<(), Added<crate::experimental::GhostNode>>,
+        RemovedComponents<crate::experimental::GhostNode>,
+    ),
 ) {
+    // The outputs count too: another system may have written them since, and
+    // a full run would put them back.
+    let mut inputs_changed = ui_stack.is_changed() || !changed_children_query.is_empty();
+    // A ghost node added or removed changes which nodes are whose UI children.
+    #[cfg(feature = "ghost_nodes")]
+    {
+        let removed_ghost = removed_ghost_nodes.read().count() > 0;
+        inputs_changed = inputs_changed || removed_ghost || !added_ghost_nodes.is_empty();
+    }
+    let mut membership = Membership::default();
+    for (id, maybe_global_zindex, maybe_zindex) in
+        root_node_query.iter_many(ui_root_nodes.iter()).matched()
+    {
+        membership.add(id, &[maybe_global_zindex.is_some(), maybe_zindex.is_some()]);
+        inputs_changed = inputs_changed
+            || maybe_global_zindex.is_some_and(|z| z.is_changed())
+            || maybe_zindex.is_some_and(|z| z.is_changed());
+    }
+    membership.next_query();
+    for (id, global_zindex, maybe_zindex) in zindex_global_node_query.iter() {
+        membership.add(id, &[maybe_zindex.is_some()]);
+        inputs_changed = inputs_changed
+            || global_zindex.is_changed()
+            || maybe_zindex.is_some_and(|z| z.is_changed());
+    }
+    membership.next_query();
+    for (id, maybe_zindex) in zindex_query.iter() {
+        membership.add(id, &[maybe_zindex.is_some()]);
+        inputs_changed = inputs_changed || maybe_zindex.is_some_and(|z| z.is_changed());
+    }
+    membership.next_query();
+    for (id, stack_index) in update_query.iter_mut() {
+        membership.add(id, &[]);
+        inputs_changed = inputs_changed || stack_index.is_changed();
+    }
+    inputs_changed |= membership.changed_since(&mut last_membership);
+
+    let skip = UiPassSkips::decide(
+        pass_skips.as_deref_mut(),
+        |skips| &mut skips.stack,
+        inputs_changed,
+    );
+    #[cfg(not(all(feature = "verify_skipped_passes", debug_assertions)))]
+    if skip {
+        return;
+    }
+    #[cfg(all(feature = "verify_skipped_passes", debug_assertions))]
+    let before = skip.then(|| {
+        (
+            ui_stack.partition.clone(),
+            ui_stack.uinodes.clone(),
+            update_query
+                .iter()
+                .map(|(id, stack_index)| (id, stack_index.0))
+                .collect::<Vec<_>>(),
+        )
+    });
+
     stack_root_order.clear();
     for (order, partition) in ui_stack.partition.iter().enumerate() {
         stack_root_order.insert(ui_stack.uinodes[partition.start], order);
@@ -128,17 +199,43 @@ pub fn ui_stack_system(
     }
 
     for (i, entity) in ui_stack.uinodes.iter().enumerate() {
-        if let Ok(mut stack_index) = update_query.get_mut(*entity) {
+        if let Ok((_, mut stack_index)) = update_query.get_mut(*entity) {
             stack_index.set_if_neq(ComputedStackIndex(i as u32));
         }
     }
+
+    #[cfg(all(feature = "verify_skipped_passes", debug_assertions))]
+    if let Some((partition, uinodes, stack_indices)) = before {
+        assert!(
+            ui_stack.partition == partition && ui_stack.uinodes == uinodes,
+            "ui_stack_system skipped a frame on which it changes the stack"
+        );
+        for (id, stack_index) in stack_indices {
+            let (_, now) = update_query
+                .get(id)
+                .expect("a skipped frame changes no query's membership");
+            assert_eq!(
+                now.0, stack_index,
+                "ui_stack_system skipped a frame on which it changes {id}'s stack index"
+            );
+        }
+    }
 }
+
+/// The UI nodes below a stack root, with the `ZIndex` that orders them among
+/// their siblings.
+type ZIndexQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, Option<Ref<'static, ZIndex>>),
+    (With<ComputedStackIndex>, Without<GlobalZIndex>),
+>;
 
 fn update_uistack_recursive(
     child_buffer: &mut Vec<(Entity, i32)>,
     node_entity: Entity,
     ui_children: &UiChildren,
-    zindex_query: &Query<Option<&ZIndex>, (With<ComputedStackIndex>, Without<GlobalZIndex>)>,
+    zindex_query: &ZIndexQuery,
     ui_stack: &mut Vec<Entity>,
 ) {
     ui_stack.push(node_entity);
@@ -151,7 +248,7 @@ fn update_uistack_recursive(
                 zindex_query
                     .get(child_entity)
                     .ok()
-                    .map(|zindex| (child_entity, zindex.map(|zindex| zindex.0).unwrap_or(0)))
+                    .map(|(_, zindex)| (child_entity, zindex.map(|zindex| zindex.0).unwrap_or(0)))
             }),
     );
     let end = child_buffer.len();

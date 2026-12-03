@@ -68,6 +68,12 @@ serialize = [
 ]
 bevy_picking = ["dep:bevy_picking", "dep:uuid"]
 
+# On a frame where the layout, stack or clipping pass would return early
+# because none of its inputs changed, run it anyway and panic if it changes
+# any output. Only in builds with debug assertions, so an optimised build
+# that turns it on still skips; it costs as much as never skipping.
+verify_skipped_passes = []
+
 # Experimental features
 ghost_nodes = []
 

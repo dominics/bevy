@@ -2,6 +2,7 @@
 use crate::experimental::GhostNode;
 use crate::{
     experimental::{UiChildren, UiRootNodes},
+    pass_skip::{ChangedUiChildren, Membership, UiPassSkips},
     ui_transform::{UiGlobalTransform, UiTransform},
     ComputedNode, ComputedUiRenderTargetInfo, ContentSize, Display, FixedNode, IgnoreScroll,
     LayoutConfig, Node, Outline, OverflowAxis, ScrollPosition,
@@ -12,7 +13,7 @@ use bevy_ecs::{
     hierarchy::{ChildOf, Children},
     lifecycle::RemovedComponents,
     query::{Added, Has, With},
-    system::{Query, Res, ResMut},
+    system::{Local, Query, Res, ResMut},
     world::Ref,
 };
 
@@ -100,7 +101,41 @@ pub fn sync_font_size_to_em_size(
     }
 }
 
+/// The nodes [`ui_layout_system`] writes the geometry of, with what it reads to
+/// work that geometry out.
+type NodeUpdateQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static mut ComputedNode,
+        Ref<'static, UiTransform>,
+        &'static mut UiGlobalTransform,
+        Ref<'static, Node>,
+        Ref<'static, EmSize>,
+        Option<Ref<'static, LayoutConfig>>,
+        Option<Ref<'static, Outline>>,
+        Option<Ref<'static, ScrollPosition>>,
+        Option<Ref<'static, IgnoreScroll>>,
+        Has<FixedNode>,
+    ),
+>;
+
+/// The removals [`ui_layout_system`] reads, taken out on each frame whether it
+/// runs or not.
+#[derive(Default)]
+pub struct LayoutRemovals {
+    children: Vec<Entity>,
+    nodes: Vec<Entity>,
+    fixed_nodes: Vec<Entity>,
+    #[cfg(feature = "ghost_nodes")]
+    ghost_nodes: Vec<Entity>,
+}
+
 /// Updates the UI's layout tree, computes the new layout geometry and then updates the sizes and transforms of all the UI nodes.
+///
+/// Returns early, leaving the same state as a full run would, on a frame where
+/// none of its inputs changed since it last ran; see [`UiPassSkips`].
 pub fn ui_layout_system(
     mut ui_surface: ResMut<UiSurface>,
     ui_root_node_query: UiRootNodes,
@@ -115,18 +150,7 @@ pub fn ui_layout_system(
     )>,
     added_node_query: Query<(), Added<Node>>,
     added_fixed_node_query: Query<Entity, Added<FixedNode>>,
-    mut node_update_query: Query<(
-        &mut ComputedNode,
-        &UiTransform,
-        &mut UiGlobalTransform,
-        &Node,
-        &EmSize,
-        Option<&LayoutConfig>,
-        Option<&Outline>,
-        Option<&ScrollPosition>,
-        Option<&IgnoreScroll>,
-        Has<FixedNode>,
-    )>,
+    mut node_update_query: NodeUpdateQuery,
     mut buffer_query: Query<&mut ComputedTextBlock>,
     mut font_system: ResMut<FontCx>,
     (mut removed_children, mut removed_nodes, mut removed_fixed_nodes): (
@@ -141,7 +165,123 @@ pub fn ui_layout_system(
         Query<Entity, Added<GhostNode>>,
         Query<(), With<GhostNode>>,
     ),
+    (mut pass_skips, mut last_membership, mut removed, changed_children_query): (
+        Option<ResMut<UiPassSkips>>,
+        Local<Option<u64>>,
+        Local<LayoutRemovals>,
+        ChangedUiChildren,
+    ),
 ) {
+    // Taken on each frame, so a frame that runs never reads a removal that an
+    // earlier, skipped frame already accounted for.
+    removed.children.clear();
+    removed.children.extend(removed_children.read());
+    removed.nodes.clear();
+    removed.nodes.extend(removed_nodes.read());
+    removed.fixed_nodes.clear();
+    removed.fixed_nodes.extend(removed_fixed_nodes.read());
+    #[cfg(feature = "ghost_nodes")]
+    {
+        removed.ghost_nodes.clear();
+        removed.ghost_nodes.extend(removed_ghost_nodes.read());
+    }
+
+    // Taffy keeps its own copy of the tree and caches its layout, so with none
+    // of these changed, `compute_layout` reaches no measure function and the
+    // fonts and text buffers it would pass one cannot change the result.
+    let mut inputs_changed = rem_size.is_changed()
+        || ui_surface.is_changed()
+        || !added_node_query.is_empty()
+        || !added_fixed_node_query.is_empty()
+        || !changed_children_query.is_empty()
+        || !removed.nodes.is_empty()
+        || !removed.fixed_nodes.is_empty()
+        || removed
+            .children
+            .iter()
+            .any(|entity| ui_surface.entity_to_taffy.contains_key(entity));
+    #[cfg(feature = "ghost_nodes")]
+    {
+        inputs_changed =
+            inputs_changed || !added_ghost_node_query.is_empty() || !removed.ghost_nodes.is_empty();
+    }
+
+    let mut membership = Membership::default();
+    for entity in ui_root_node_query.iter() {
+        membership.add(entity, &[]);
+    }
+    membership.next_query();
+    for entity in fixed_nodes_query.iter() {
+        membership.add(entity, &[]);
+    }
+    membership.next_query();
+    for (entity, node, em_size, content_size, computed_target) in node_query.iter_mut() {
+        membership.add(entity, &[]);
+        inputs_changed = inputs_changed
+            || node.is_changed()
+            || em_size.is_changed()
+            || content_size.is_changed()
+            || computed_target.is_changed();
+    }
+    membership.next_query();
+    for (
+        entity,
+        computed_node,
+        transform,
+        global_transform,
+        node,
+        em_size,
+        layout_config,
+        outline,
+        scroll_position,
+        ignore_scroll,
+        is_fixed_node,
+    ) in node_update_query.iter_mut()
+    {
+        membership.add(
+            entity,
+            &[
+                layout_config.is_some(),
+                outline.is_some(),
+                scroll_position.is_some(),
+                ignore_scroll.is_some(),
+                is_fixed_node,
+            ],
+        );
+        // The outputs count too: another system may have written them since,
+        // and a full run would put them back.
+        inputs_changed = inputs_changed
+            || computed_node.is_changed()
+            || global_transform.is_changed()
+            || transform.is_changed()
+            || node.is_changed()
+            || em_size.is_changed()
+            || layout_config.is_some_and(|c| c.is_changed())
+            || outline.is_some_and(|c| c.is_changed())
+            || scroll_position.is_some_and(|c| c.is_changed())
+            || ignore_scroll.is_some_and(|c| c.is_changed());
+    }
+    inputs_changed |= membership.changed_since(&mut last_membership);
+
+    let skip = UiPassSkips::decide(
+        pass_skips.as_deref_mut(),
+        |skips| &mut skips.layout,
+        inputs_changed,
+    );
+    #[cfg(not(all(feature = "verify_skipped_passes", debug_assertions)))]
+    if skip {
+        return;
+    }
+    #[cfg(all(feature = "verify_skipped_passes", debug_assertions))]
+    let before = skip.then(|| {
+        node_update_query
+            .iter()
+            .map(|(entity, computed_node, _, global_transform, ..)| {
+                (entity, *computed_node, *global_transform)
+            })
+            .collect::<Vec<_>>()
+    });
+
     // `Val::Rem` resolves from rem size so need to recalc when this changes
     let rem_size_changed = rem_size.is_changed();
 
@@ -172,7 +312,7 @@ pub fn ui_layout_system(
     // update and remove children
     #[cfg(not(feature = "ghost_nodes"))]
     {
-        for entity in removed_children.read() {
+        for &entity in &removed.children {
             ui_surface.try_remove_children(entity);
         }
     }
@@ -183,14 +323,14 @@ pub fn ui_layout_system(
         ui_surface.dirty_ghost_children_scratch.clear();
         for entity in added_ghost_node_query
             .iter()
-            .chain(removed_ghost_nodes.read())
+            .chain(removed.ghost_nodes.iter().copied())
         {
             if let Some(parent) = ui_children.get_parent(entity) {
                 ui_surface.dirty_ghost_children_scratch.insert(parent);
             }
         }
 
-        for entity in removed_children.read() {
+        for &entity in &removed.children {
             ui_surface.try_remove_children(entity);
             if ghost_node_query.contains(entity)
                 && let Some(parent) = ui_children.get_parent(entity)
@@ -202,14 +342,16 @@ pub fn ui_layout_system(
 
     // clean up removed nodes after syncing children to avoid potential panic (invalid SlotMap key used)
     ui_surface.remove_entities(
-        removed_nodes
-            .read()
+        removed
+            .nodes
+            .iter()
+            .copied()
             .filter(|entity| !node_query.contains(*entity)),
     );
 
     let fixed_node_changes = added_fixed_node_query
         .iter()
-        .chain(removed_fixed_nodes.read())
+        .chain(removed.fixed_nodes.iter().copied())
         .collect::<EntityHashSet>();
 
     for ui_root_entity in ui_root_node_query.iter().chain(fixed_nodes_query.iter()) {
@@ -292,6 +434,21 @@ pub fn ui_layout_system(
         );
     }
 
+    #[cfg(all(feature = "verify_skipped_passes", debug_assertions))]
+    if let Some(before) = before {
+        for (entity, computed_node, global_transform) in before {
+            let (_, now_computed_node, _, now_global_transform, ..) = node_update_query
+                .get(entity)
+                .expect("a skipped frame changes no query's membership");
+            assert!(
+                *now_computed_node == computed_node && *now_global_transform == global_transform,
+                "ui_layout_system skipped a frame on which it changes {entity}: \
+                 {computed_node:?} {global_transform:?} became \
+                 {now_computed_node:?} {now_global_transform:?}"
+            );
+        }
+    }
+
     // Returns the combined bounding box of the node and any of its overflowing children.
     fn update_uinode_geometry_recursive(
         root: Entity,
@@ -300,18 +457,7 @@ pub fn ui_layout_system(
         inherited_use_rounding: bool,
         target_size: Vec2,
         mut inherited_transform: Affine2,
-        node_update_query: &mut Query<(
-            &mut ComputedNode,
-            &UiTransform,
-            &mut UiGlobalTransform,
-            &Node,
-            &EmSize,
-            Option<&LayoutConfig>,
-            Option<&Outline>,
-            Option<&ScrollPosition>,
-            Option<&IgnoreScroll>,
-            Has<FixedNode>,
-        )>,
+        node_update_query: &mut NodeUpdateQuery,
         ui_children: &UiChildren,
         inverse_target_scale_factor: f32,
         parent_size: Vec2,
@@ -319,6 +465,7 @@ pub fn ui_layout_system(
         rem_size: RemSize,
     ) {
         if let Ok((
+            _,
             mut node,
             transform,
             mut global_transform,
