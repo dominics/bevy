@@ -15,6 +15,9 @@ const GLYPH_ATLAS_PADDING: u32 = 2;
 pub struct GlyphCacheKey {
     /// Id used to look up the glyph
     pub glyph_id: u16,
+    /// Font size via `f32::to_bits`, since the atlases of a font hold its
+    /// glyphs of each size
+    pub font_size_bits: u32,
 }
 
 /// Rasterized glyphs are cached, stored in, and retrieved from, a `FontAtlas`.
@@ -140,18 +143,13 @@ pub fn add_glyph_to_atlas(
     textures: &mut Assets<Image>,
     scaler: &mut Scaler,
     font_smoothing: FontSmoothing,
-    glyph_id: u16,
+    cache_key: GlyphCacheKey,
 ) -> Result<GlyphAtlasInfo, TextError> {
+    let glyph_id = cache_key.glyph_id;
     let (glyph_texture, offset, is_alpha_mask) =
         get_outlined_glyph_texture(scaler, glyph_id, font_smoothing)?;
     let mut add_char_to_font_atlas = |atlas: &mut FontAtlas| -> Result<(), TextError> {
-        atlas.add_glyph(
-            textures,
-            GlyphCacheKey { glyph_id },
-            &glyph_texture,
-            offset,
-            is_alpha_mask,
-        )
+        atlas.add_glyph(textures, cache_key, &glyph_texture, offset, is_alpha_mask)
     };
     if !font_atlases
         .iter_mut()
@@ -172,19 +170,12 @@ pub fn add_glyph_to_atlas(
 
         let mut new_atlas = FontAtlas::new(textures, UVec2::splat(containing), font_smoothing);
 
-        new_atlas.add_glyph(
-            textures,
-            GlyphCacheKey { glyph_id },
-            &glyph_texture,
-            offset,
-            is_alpha_mask,
-        )?;
+        new_atlas.add_glyph(textures, cache_key, &glyph_texture, offset, is_alpha_mask)?;
 
         font_atlases.push(new_atlas);
     }
 
-    get_glyph_atlas_info(font_atlases, GlyphCacheKey { glyph_id })
-        .ok_or(TextError::InconsistentAtlasState)
+    get_glyph_atlas_info(font_atlases, cache_key).ok_or(TextError::InconsistentAtlasState)
 }
 
 /// Get the texture of the glyph as a rendered image, and its offset
@@ -311,7 +302,10 @@ mod allocation_regression_tests {
             &mut textures,
             &mut scaler,
             FontSmoothing::AntiAliased,
-            glyph_id,
+            GlyphCacheKey {
+                glyph_id,
+                font_size_bits: 1479f32.to_bits(),
+            },
         )
         .expect("a newly created atlas should fit the glyph that requested it");
     }

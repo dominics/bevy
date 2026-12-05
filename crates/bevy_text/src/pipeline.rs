@@ -391,12 +391,14 @@ impl TextPipeline {
                                 continue;
                             };
 
-                            let font_atlases = font_atlas_set.entry(font_atlas_key).or_default();
+                            let font_atlases =
+                                font_atlas_set.entry(font_atlas_key.page_key()).or_default();
+                            let cache_key = crate::GlyphCacheKey {
+                                glyph_id,
+                                font_size_bits: font_atlas_key.font_size_bits,
+                            };
 
-                            let atlas_info = match get_glyph_atlas_info(
-                                font_atlases,
-                                crate::GlyphCacheKey { glyph_id },
-                            ) {
+                            let atlas_info = match get_glyph_atlas_info(font_atlases, cache_key) {
                                 Some(info) => info,
                                 None => {
                                     if maybe_scaler.is_none() {
@@ -418,7 +420,7 @@ impl TextPipeline {
                                         textures,
                                         maybe_scaler.as_mut().unwrap(),
                                         font_smoothing,
-                                        glyph_id,
+                                        cache_key,
                                     )?
                                 }
                             };

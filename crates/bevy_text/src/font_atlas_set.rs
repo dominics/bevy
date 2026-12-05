@@ -24,14 +24,27 @@ pub struct FontAtlasKey {
     pub font_smoothing: FontSmoothing,
 }
 
-/// Set of rasterized fonts stored in [`FontAtlas`]es.
+impl FontAtlasKey {
+    /// The key of the atlases this font's glyphs go into, the same for each
+    /// size: glyphs of all sizes of one face share atlas pages, so text in
+    /// several sizes draws from one texture.
+    pub fn page_key(&self) -> FontAtlasKey {
+        FontAtlasKey {
+            font_size_bits: 0,
+            ..*self
+        }
+    }
+}
+
+/// Set of rasterized fonts stored in [`FontAtlas`]es, keyed by
+/// [`FontAtlasKey::page_key`].
 #[derive(Debug, Default, Resource, Deref, DerefMut)]
 pub struct FontAtlasSet(HashMap<FontAtlasKey, Vec<FontAtlas>>);
 
 impl FontAtlasSet {
     /// Checks whether the given subpixel-offset glyph is contained in any of the [`FontAtlas`]es for the font identified by the given [`FontAtlasKey`].
     pub fn has_glyph(&self, cache_key: GlyphCacheKey, font_key: &FontAtlasKey) -> bool {
-        self.get(font_key)
+        self.get(&font_key.page_key())
             .is_some_and(|font_atlas| font_atlas.iter().any(|atlas| atlas.has_glyph(cache_key)))
     }
 
