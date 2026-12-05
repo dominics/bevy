@@ -133,7 +133,11 @@ impl SortedPhaseItem for TransparentUi {
 
     #[inline]
     fn sort(items: &mut IndexMap<(Entity, MainEntity), TransparentUi, EntityHash>) {
-        items.sort_by_key(|_, value| value.sort_key());
+        // Kept items are usually in order already, and a stable sort would
+        // leave them as they are.
+        if !items.values().is_sorted_by_key(SortedPhaseItem::sort_key) {
+            items.sort_by_key(|_, value| value.sort_key());
+        }
     }
 
     fn recalculate_sort_keys(

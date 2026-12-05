@@ -52,6 +52,10 @@ bevy_ui_debug = []
 # In a build with debug assertions, checks on each frame that the vertices kept
 # for each UI item match what it would generate now. Slow; for tests.
 verify_retained_vertices = []
+# In a build with debug assertions, checks on each frame that keeps last
+# frame's UI batches that an index pass would build the same ones. Slow; for
+# tests.
+verify_kept_ui_batches = []
 
 [lints]
 workspace = true

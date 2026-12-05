@@ -25,7 +25,7 @@ mod debug_overlay;
 use bevy_a11y::AccessibilitySystems;
 use bevy_camera::visibility::InheritedVisibility;
 use bevy_camera::{Camera, Camera2d, Camera3d, RenderTarget};
-use bevy_ecs::entity::{EntityHashMap, EntityIndexMap};
+use bevy_ecs::entity::{EntityHashMap, EntityHashSet, EntityIndexMap};
 use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_render::camera::{extract_cameras, CameraMainPassTextureFormats};
@@ -54,8 +54,8 @@ use bevy_math::{proj, Affine2, FloatOrd, Rect, UVec4, Vec2};
 use bevy_render::{
     render_asset::RenderAssets,
     render_phase::{
-        sort_phase_system, AddRenderCommand, DrawFunctions, PhaseItem, PhaseItemExtraIndex,
-        ViewSortedRenderPhases,
+        sort_phase_system, AddRenderCommand, DrawFunctionId, DrawFunctions, PhaseItem,
+        PhaseItemExtraIndex, ViewSortedRenderPhases,
     },
     render_resource::*,
     renderer::{RenderDevice, RenderQueue},
@@ -236,6 +236,7 @@ impl Plugin for UiRenderPlugin {
             .init_gpu_resource::<SpecializedRenderPipelines<UiPipeline>>()
             .init_gpu_resource::<ImageNodeBindGroups>()
             .init_gpu_resource::<UiMeta>()
+            .init_resource::<RetainedUiPhase>()
             .init_resource::<ExtractedUiNodes>()
             .allow_ambiguous_resource::<ExtractedUiNodes>()
             .init_resource::<DrawFunctions<TransparentUi>>()
@@ -2004,6 +2005,8 @@ pub struct UiMeta {
     vertices: RawBufferVec<UiQuad>,
     indices: RawBufferVec<u32>,
     view_bind_group: Option<BindGroup>,
+    /// The view uniform buffer `view_bind_group` binds.
+    view_buffer: Option<BufferId>,
     batches: Vec<UiBatch>,
     vertex_uploads: UiVertexUploads,
 }
@@ -2014,6 +2017,7 @@ impl Default for UiMeta {
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             indices: RawBufferVec::new(BufferUsages::INDEX),
             view_bind_group: None,
+            view_buffer: None,
             batches: Vec::new(),
             vertex_uploads: UiVertexUploads::default(),
         }
@@ -2030,7 +2034,7 @@ pub(crate) const QUAD_VERTEX_POSITIONS: [Vec2; 4] = [
 /// The two triangles of a [`UiQuad`], as offsets from its first vertex.
 pub(crate) const QUAD_INDICES: [u32; 6] = [0, 2, 3, 0, 1, 2];
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct UiBatch {
     pub range: Range<u32>,
     pub image: AssetId<Image>,
@@ -2056,60 +2060,153 @@ pub mod shader_flags {
     pub const INVERT: u32 = 4096;
 }
 
-pub fn queue_uinodes(
-    extracted_uinodes: Res<ExtractedUiNodes>,
-    ui_pipeline: Res<UiPipeline>,
-    mut pipelines: ResMut<SpecializedRenderPipelines<UiPipeline>>,
-    mut transparent_render_phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
-    render_views: Query<(&UiCameraView, Option<&UiAntiAlias>), With<ExtractedView>>,
-    camera_views: Query<&ExtractedView>,
-    pipeline_cache: Res<PipelineCache>,
-    draw_functions: Res<DrawFunctions<TransparentUi>>,
-) {
-    let draw_function = draw_functions.read().id::<DrawUi>();
-    let mut current_camera_entity = Entity::PLACEHOLDER;
-    let mut current_phase = None;
+/// The view and pipeline a UI camera's items are queued with, or `None` if the
+/// camera has no phase to draw into this frame.
+type UiCameraPhase = Option<(RetainedViewEntity, CachedRenderPipelineId)>;
 
-    for (main_entity, (extracted_camera_entity, extracted_sub_uinodes)) in
-        extracted_uinodes.uinodes.iter()
-    {
-        if current_camera_entity != *extracted_camera_entity {
-            current_phase = render_views.get(*extracted_camera_entity).ok().and_then(
-                |(default_camera_view, ui_anti_alias)| {
-                    camera_views
-                        .get(default_camera_view.0)
-                        .ok()
-                        .and_then(|view| {
-                            transparent_render_phases
-                                .get_mut(&view.retained_view_entity)
-                                .map(|transparent_phase| {
-                                    let pipeline = pipelines.specialize(
-                                        &pipeline_cache,
-                                        &ui_pipeline,
-                                        UiPipelineKey {
-                                            target_format: view.target_format,
-                                            anti_alias: matches!(
-                                                ui_anti_alias,
-                                                None | Some(UiAntiAlias::On)
-                                            ),
-                                        },
-                                    );
-                                    (pipeline, transparent_phase)
-                                })
-                        })
-                },
-            );
-            current_camera_entity = *extracted_camera_entity;
+/// The UI items kept in the views' [`TransparentUi`] phases from one frame to
+/// the next.
+///
+/// `queue_uinodes` re-queues only the nodes extraction marked changed, so the
+/// phases keep their order and the sort finds nothing to move.
+/// `prepare_uinodes` keeps last frame's batches and indices while nothing they
+/// were built from changed.
+#[derive(Resource)]
+pub struct RetainedUiPhase {
+    /// Each UI camera's phase as it was when its items were queued, sorted by
+    /// camera.
+    cameras: Vec<(Entity, UiCameraPhase)>,
+    /// The phase items each main-world node holds, and the view they are in.
+    nodes: MainEntityHashMap<(RetainedViewEntity, Vec<Entity>)>,
+    /// How many items this module holds in each view's phase.
+    counts: HashMap<RetainedViewEntity, usize>,
+    /// Whether the last prepare found items of other UI pipelines in a phase.
+    /// Their transient items are removed with `swap_remove`, which moves the
+    /// kept ones, so while they are present each frame is queued afresh.
+    foreign_items: bool,
+    /// Whether [`UiMeta`]'s batches and indices must be built again: set by
+    /// any change to what they are built from, and cleared only by an index
+    /// pass that placed each item.
+    batches_stale: bool,
+}
+
+impl Default for RetainedUiPhase {
+    fn default() -> Self {
+        Self {
+            cameras: Vec::new(),
+            nodes: MainEntityHashMap::default(),
+            counts: HashMap::default(),
+            foreign_items: false,
+            batches_stale: true,
         }
+    }
+}
 
-        let Some((pipeline, transparent_phase)) = current_phase.as_mut() else {
-            continue;
+impl RetainedUiPhase {
+    /// Brings the phases up to date with this frame's extracted nodes. Returns
+    /// how many phase items were added or removed.
+    fn queue(
+        &mut self,
+        mut cameras: Vec<(Entity, UiCameraPhase)>,
+        extracted_uinodes: &ExtractedUiNodes,
+        phases: &mut ViewSortedRenderPhases<TransparentUi>,
+        draw_function: DrawFunctionId,
+    ) -> usize {
+        cameras.sort_unstable_by_key(|(camera, _)| *camera);
+        let mut requeue_all = self.foreign_items || cameras != self.cameras;
+        if !requeue_all {
+            // A phase made afresh, or emptied by anything else, no longer holds
+            // what this module put there.
+            for (view, count) in &self.counts {
+                let held = phases.get(view).map_or(0, |phase| {
+                    phase
+                        .items
+                        .values()
+                        .filter(|item| item.draw_function == draw_function)
+                        .count()
+                });
+                if held != *count {
+                    requeue_all = true;
+                    break;
+                }
+            }
+        }
+        self.cameras = cameras;
+
+        let mut edits = 0;
+        if requeue_all {
+            for phase in phases.values_mut() {
+                let before = phase.items.len();
+                phase
+                    .items
+                    .retain(|_, item| item.draw_function != draw_function);
+                edits += before - phase.items.len();
+            }
+            self.nodes.clear();
+            self.counts.clear();
+            for main_entity in extracted_uinodes.uinodes.keys() {
+                edits += self.add_node(*main_entity, extracted_uinodes, phases, draw_function);
+            }
+        } else {
+            let mut removed: HashMap<RetainedViewEntity, EntityHashSet> = HashMap::default();
+            for main_entity in extracted_uinodes.changed.iter() {
+                if let Some((view, render_entities)) = self.nodes.remove(main_entity) {
+                    *self.counts.entry(view).or_default() -= render_entities.len();
+                    removed.entry(view).or_default().extend(render_entities);
+                }
+            }
+            for (view, render_entities) in &removed {
+                if let Some(phase) = phases.get_mut(view) {
+                    // `retain` keeps the order the other items were sorted in.
+                    let before = phase.items.len();
+                    phase
+                        .items
+                        .retain(|(render_entity, _), _| !render_entities.contains(render_entity));
+                    edits += before - phase.items.len();
+                }
+            }
+            for main_entity in extracted_uinodes.changed.iter() {
+                edits += self.add_node(*main_entity, extracted_uinodes, phases, draw_function);
+            }
+        }
+        if edits > 0 {
+            self.batches_stale = true;
+        }
+        edits
+    }
+
+    /// Queues `main_entity`'s extracted items into its camera's phase, if it
+    /// has items and the camera has a phase. Returns how many were queued.
+    fn add_node(
+        &mut self,
+        main_entity: MainEntity,
+        extracted_uinodes: &ExtractedUiNodes,
+        phases: &mut ViewSortedRenderPhases<TransparentUi>,
+        draw_function: DrawFunctionId,
+    ) -> usize {
+        let Some((camera, sub_uinodes)) = extracted_uinodes.uinodes.get(&main_entity) else {
+            return 0;
         };
-        for (render_entity, extracted_uinode) in extracted_sub_uinodes.iter() {
-            transparent_phase.add_transient(TransparentUi {
+        if sub_uinodes.is_empty() {
+            return 0;
+        }
+        let Some((view, pipeline)) = self
+            .cameras
+            .binary_search_by_key(camera, |(camera, _)| *camera)
+            .ok()
+            .and_then(|index| self.cameras[index].1)
+        else {
+            return 0;
+        };
+        let Some(phase) = phases.get_mut(&view) else {
+            return 0;
+        };
+        let mut render_entities = Vec::with_capacity(sub_uinodes.len());
+        for (render_entity, extracted_uinode) in sub_uinodes.iter() {
+            phase.add_retained(TransparentUi {
                 draw_function,
-                pipeline: *pipeline,
-                entity: (*render_entity, *main_entity),
+                pipeline,
+                entity: (*render_entity, main_entity),
                 sort_key: FloatOrd(extracted_uinode.z_order),
                 // batch_range will be calculated in prepare_uinodes
                 batch_range: 0..0,
@@ -2117,8 +2214,65 @@ pub fn queue_uinodes(
                 indexed: true,
                 batch_index: None,
             });
+            render_entities.push(*render_entity);
+        }
+        let queued = render_entities.len();
+        *self.counts.entry(view).or_default() += queued;
+        self.nodes.insert(main_entity, (view, render_entities));
+        queued
+    }
+
+    /// Marks the batches stale if the vertex pass placed any node, or if a
+    /// phase holds items of other UI pipelines.
+    fn check_batches(&mut self, placed: bool, phases: &ViewSortedRenderPhases<TransparentUi>) {
+        self.foreign_items = phases
+            .iter()
+            .any(|(view, phase)| phase.items.len() != self.counts.get(view).copied().unwrap_or(0));
+        if placed || self.foreign_items {
+            self.batches_stale = true;
         }
     }
+}
+
+pub fn queue_uinodes(
+    extracted_uinodes: Res<ExtractedUiNodes>,
+    ui_pipeline: Res<UiPipeline>,
+    mut pipelines: ResMut<SpecializedRenderPipelines<UiPipeline>>,
+    mut transparent_render_phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    mut retained: ResMut<RetainedUiPhase>,
+    render_views: Query<(Entity, &UiCameraView, Option<&UiAntiAlias>), With<ExtractedView>>,
+    camera_views: Query<&ExtractedView>,
+    pipeline_cache: Res<PipelineCache>,
+    draw_functions: Res<DrawFunctions<TransparentUi>>,
+) {
+    let draw_function = draw_functions.read().id::<DrawUi>();
+    let cameras = render_views
+        .iter()
+        .map(|(camera, default_camera_view, ui_anti_alias)| {
+            let phase = camera_views
+                .get(default_camera_view.0)
+                .ok()
+                .filter(|view| transparent_render_phases.contains_key(&view.retained_view_entity))
+                .map(|view| {
+                    let pipeline = pipelines.specialize(
+                        &pipeline_cache,
+                        &ui_pipeline,
+                        UiPipelineKey {
+                            target_format: view.target_format,
+                            anti_alias: matches!(ui_anti_alias, None | Some(UiAntiAlias::On)),
+                        },
+                    );
+                    (view.retained_view_entity, pipeline)
+                });
+            (camera, phase)
+        })
+        .collect();
+    retained.queue(
+        cameras,
+        &extracted_uinodes,
+        &mut transparent_render_phases,
+        draw_function,
+    );
 }
 
 #[derive(Resource, Default)]
@@ -2296,6 +2450,7 @@ impl UiVertexArena {
 
     /// Brings the arena up to date with this frame's extracted nodes: places the
     /// nodes in `to_place` again, or all of them if the arena needs rebuilding.
+    /// Returns whether it rebuilt the arena.
     fn update(
         &mut self,
         vertices: &mut Vec<UiQuad>,
@@ -2304,7 +2459,7 @@ impl UiVertexArena {
         extracted_uinodes: &ExtractedUiNodes,
         to_place: &MainEntityHashSet,
         gpu_images: &RenderAssets<GpuImage>,
-    ) {
+    ) -> bool {
         if self.needs_compaction() || (self.top > 0 && vertices.is_empty()) {
             self.reset();
             vertices.clear();
@@ -2319,6 +2474,7 @@ impl UiVertexArena {
                     gpu_images,
                 );
             }
+            true
         } else {
             for main_entity in to_place.iter() {
                 self.place_node(
@@ -2330,6 +2486,7 @@ impl UiVertexArena {
                     gpu_images,
                 );
             }
+            false
         }
     }
 }
@@ -2399,6 +2556,154 @@ impl UiVertexUploads {
     }
 }
 
+/// Builds the UI batches and their indices for the items in `phases`, and sets
+/// each UI item's batch range and index. `image_ready` says whether an image
+/// is on the GPU. Returns false if an item was left out because its image or
+/// its slot was missing, so that the next frame builds them again.
+fn build_ui_batches(
+    phases: &mut ViewSortedRenderPhases<TransparentUi>,
+    extracted_uinodes: &ExtractedUiNodes,
+    slots: &EntityHashMap<ArenaSlot>,
+    image_ready: impl Fn(AssetId<Image>) -> bool,
+    indices: &mut Vec<u32>,
+    batches: &mut Vec<UiBatch>,
+) -> bool {
+    indices.clear();
+    batches.clear();
+    let mut complete = true;
+
+    for ui_phase in phases.values_mut() {
+        let mut batch_item_index = 0;
+        let mut batch_image_handle = None;
+
+        for item_index in 0..ui_phase.items.len() {
+            let item = &mut ui_phase.items[item_index];
+            let Some(extracted_uinode) = extracted_uinodes
+                .uinodes
+                .get(&item.main_entity())
+                .and_then(|(_, sub_uinodes)| sub_uinodes.get(&item.entity()))
+            else {
+                batch_image_handle = None;
+                continue;
+            };
+            // Kept items still hold last frame's batch.
+            item.batch_range = 0..0;
+            item.batch_index = None;
+            let Some(generated) = slots.get(&item.entity()).map(|slot| slot.item) else {
+                complete = false;
+                batch_image_handle = None;
+                continue;
+            };
+
+            // Initialize the batch range to be zero-length initially.
+            // We'll extend it as we accumulate items into this batch.
+            item.batch_range = (item_index as u32)..(item_index as u32);
+
+            let mut existing_batch = batches.last_mut();
+
+            if batch_image_handle.is_none()
+                || existing_batch.is_none()
+                || (batch_image_handle != Some(AssetId::default())
+                    && extracted_uinode.image != AssetId::default()
+                    && batch_image_handle != Some(extracted_uinode.image))
+            {
+                if image_ready(extracted_uinode.image) {
+                    batch_item_index = item_index;
+                    batch_image_handle = Some(extracted_uinode.image);
+
+                    item.batch_index = Some(batches.len() as u32);
+                    batches.push(UiBatch {
+                        range: indices.len() as u32..indices.len() as u32,
+                        image: extracted_uinode.image,
+                    });
+
+                    existing_batch = batches.last_mut();
+                } else {
+                    complete = false;
+                    continue;
+                }
+            } else if batch_image_handle == Some(AssetId::default())
+                && extracted_uinode.image != AssetId::default()
+            {
+                if let Some(ref mut existing_batch) = existing_batch
+                    && image_ready(extracted_uinode.image)
+                {
+                    batch_image_handle = Some(extracted_uinode.image);
+                    existing_batch.image = extracted_uinode.image;
+                } else {
+                    complete = false;
+                    continue;
+                }
+            }
+
+            // Culled item
+            if generated.quads == 0 {
+                continue;
+            }
+
+            for quad in 0..generated.quads {
+                let vertex_base = (generated.quad_start + quad) * 4;
+                for &i in &QUAD_INDICES {
+                    indices.push(vertex_base + i);
+                }
+            }
+
+            existing_batch.unwrap().range.end = indices.len() as u32;
+            ui_phase.items[batch_item_index].batch_range_mut().end += 1;
+        }
+    }
+    complete
+}
+
+/// Panics if the kept batches, indices or items' batch ranges differ from what
+/// an index pass builds now.
+#[cfg(any(test, all(feature = "verify_kept_ui_batches", debug_assertions)))]
+fn verify_kept_ui_batches(
+    phases: &mut ViewSortedRenderPhases<TransparentUi>,
+    extracted_uinodes: &ExtractedUiNodes,
+    slots: &EntityHashMap<ArenaSlot>,
+    image_ready: impl Fn(AssetId<Image>) -> bool,
+    indices: &[u32],
+    batches: &[UiBatch],
+) {
+    let kept_items: Vec<Vec<(Range<u32>, Option<u32>)>> = phases
+        .values()
+        .map(|phase| {
+            phase
+                .items
+                .values()
+                .map(|item| (item.batch_range.clone(), item.batch_index))
+                .collect()
+        })
+        .collect();
+    let mut fresh_indices = Vec::new();
+    let mut fresh_batches = Vec::new();
+    build_ui_batches(
+        phases,
+        extracted_uinodes,
+        slots,
+        image_ready,
+        &mut fresh_indices,
+        &mut fresh_batches,
+    );
+    let fresh_items: Vec<Vec<(Range<u32>, Option<u32>)>> = phases
+        .values()
+        .map(|phase| {
+            phase
+                .items
+                .values()
+                .map(|item| (item.batch_range.clone(), item.batch_index))
+                .collect()
+        })
+        .collect();
+    assert!(
+        kept_items == fresh_items,
+        "kept UI items hold stale batch ranges"
+    );
+    assert_eq!(batches, &fresh_batches[..], "kept UI batches are stale");
+    assert!(indices == &fresh_indices[..], "kept UI indices are stale");
+}
+
 pub(crate) fn prepare_uinodes(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -2410,8 +2715,8 @@ pub(crate) fn prepare_uinodes(
     mut image_bind_groups: ResMut<ImageNodeBindGroups>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
+    mut retained: ResMut<RetainedUiPhase>,
     events: Res<SpriteAssetEvents>,
-    mut previous_len: Local<usize>,
     mut arena: Local<UiVertexArena>,
     mut scratch: Local<Vec<UiVertex>>,
 ) {
@@ -2448,7 +2753,7 @@ pub(crate) fn prepare_uinodes(
         }
     }
     let ui_meta = ui_meta.as_mut();
-    arena.update(
+    let rebuilt = arena.update(
         ui_meta.vertices.values_mut(),
         &mut ui_meta.vertex_uploads,
         &mut scratch,
@@ -2464,129 +2769,72 @@ pub(crate) fn prepare_uinodes(
         &gpu_images,
     );
 
-    let Some(view_binding) = view_uniforms.uniforms.binding() else {
+    // The batches and indices depend on the phases' order, each item's image
+    // and slot, and which images are on the GPU. A node whose image changed is
+    // placed again above, so it is in `to_place` too.
+    retained.check_batches(rebuilt || !to_place.is_empty(), &phases);
+
+    let Some(view_buffer) = view_uniforms.uniforms.buffer() else {
         return;
     };
-    let mut batches: Vec<UiBatch> = Vec::with_capacity(*previous_len);
+    if ui_meta.view_buffer != Some(view_buffer.id()) {
+        let Some(view_binding) = view_uniforms.uniforms.binding() else {
+            return;
+        };
+        ui_meta.view_bind_group = Some(render_device.create_bind_group(
+            "ui_view_bind_group",
+            &pipeline_cache.get_bind_group_layout(&ui_pipeline.view_layout),
+            &BindGroupEntries::single(view_binding),
+        ));
+        ui_meta.view_buffer = Some(view_buffer.id());
+    }
 
-    ui_meta.view_bind_group = Some(render_device.create_bind_group(
-        "ui_view_bind_group",
-        &pipeline_cache.get_bind_group_layout(&ui_pipeline.view_layout),
-        &BindGroupEntries::single(view_binding),
-    ));
-
-    // Index pass
-    ui_meta.indices.clear();
-
-    for ui_phase in phases.values_mut() {
-        let mut batch_item_index = 0;
-        let mut batch_image_handle = None;
-
-        for item_index in 0..ui_phase.items.len() {
-            let item = &mut ui_phase.items[item_index];
-            let Some(extracted_uinode) = extracted_uinodes
-                .uinodes
-                .get(&item.main_entity())
-                .and_then(|(_, sub_uinodes)| sub_uinodes.get(&item.entity()))
-            else {
-                batch_image_handle = None;
+    let image_ready = |image| gpu_images.get(image).is_some();
+    if retained.batches_stale {
+        // Index pass
+        let complete = build_ui_batches(
+            &mut phases,
+            &extracted_uinodes,
+            &arena.slots,
+            image_ready,
+            ui_meta.indices.values_mut(),
+            &mut ui_meta.batches,
+        );
+        retained.batches_stale = !complete;
+        for batch in &ui_meta.batches {
+            let Some(gpu_image) = gpu_images.get(batch.image) else {
                 continue;
             };
-            let Some(generated) = arena.slots.get(&item.entity()).map(|slot| slot.item) else {
-                batch_image_handle = None;
-                continue;
-            };
-
-            // Initialize the batch range to be zero-length initially.
-            // We'll extend it as we accumulate items into this batch.
-            item.batch_range = (item_index as u32)..(item_index as u32);
-
-            let mut existing_batch = batches.last_mut();
-
-            if batch_image_handle.is_none()
-                || existing_batch.is_none()
-                || (batch_image_handle != Some(AssetId::default())
-                    && extracted_uinode.image != AssetId::default()
-                    && batch_image_handle != Some(extracted_uinode.image))
-            {
-                if let Some(gpu_image) = gpu_images.get(extracted_uinode.image) {
-                    batch_item_index = item_index;
-                    batch_image_handle = Some(extracted_uinode.image);
-
-                    item.batch_index = Some(batches.len() as u32);
-                    batches.push(UiBatch {
-                        range: ui_meta.indices.len() as u32..ui_meta.indices.len() as u32,
-                        image: extracted_uinode.image,
-                    });
-
-                    image_bind_groups
-                        .values
-                        .entry(extracted_uinode.image)
-                        .or_insert_with(|| {
-                            render_device.create_bind_group(
-                                "ui_material_bind_group",
-                                &pipeline_cache.get_bind_group_layout(&ui_pipeline.image_layout),
-                                &BindGroupEntries::sequential((
-                                    &gpu_image.texture_view,
-                                    &gpu_image.sampler,
-                                )),
-                            )
-                        });
-
-                    existing_batch = batches.last_mut();
-                } else {
-                    continue;
-                }
-            } else if batch_image_handle == Some(AssetId::default())
-                && extracted_uinode.image != AssetId::default()
-            {
-                if let Some(ref mut existing_batch) = existing_batch
-                    && let Some(gpu_image) = gpu_images.get(extracted_uinode.image)
-                {
-                    batch_image_handle = Some(extracted_uinode.image);
-                    existing_batch.image = extracted_uinode.image;
-
-                    image_bind_groups
-                        .values
-                        .entry(extracted_uinode.image)
-                        .or_insert_with(|| {
-                            render_device.create_bind_group(
-                                "ui_material_bind_group",
-                                &pipeline_cache.get_bind_group_layout(&ui_pipeline.image_layout),
-                                &BindGroupEntries::sequential((
-                                    &gpu_image.texture_view,
-                                    &gpu_image.sampler,
-                                )),
-                            )
-                        });
-                } else {
-                    continue;
-                }
-            }
-
-            // Culled item
-            if generated.quads == 0 {
-                continue;
-            }
-
-            for quad in 0..generated.quads {
-                let vertex_base = (generated.quad_start + quad) * 4;
-                for &i in &QUAD_INDICES {
-                    ui_meta.indices.push(vertex_base + i);
-                }
-            }
-
-            existing_batch.unwrap().range.end = ui_meta.indices.len() as u32;
-            ui_phase.items[batch_item_index].batch_range_mut().end += 1;
+            image_bind_groups
+                .values
+                .entry(batch.image)
+                .or_insert_with(|| {
+                    render_device.create_bind_group(
+                        "ui_material_bind_group",
+                        &pipeline_cache.get_bind_group_layout(&ui_pipeline.image_layout),
+                        &BindGroupEntries::sequential((
+                            &gpu_image.texture_view,
+                            &gpu_image.sampler,
+                        )),
+                    )
+                });
         }
+        ui_meta.indices.write_buffer(&render_device, &render_queue);
+    } else {
+        #[cfg(all(feature = "verify_kept_ui_batches", debug_assertions))]
+        verify_kept_ui_batches(
+            &mut phases,
+            &extracted_uinodes,
+            &arena.slots,
+            image_ready,
+            ui_meta.indices.values(),
+            &ui_meta.batches,
+        );
     }
 
     ui_meta
         .vertex_uploads
         .write(&mut ui_meta.vertices, &render_device, &render_queue);
-    ui_meta.indices.write_buffer(&render_device, &render_queue);
-    *previous_len = batches.len();
-    ui_meta.batches = batches;
 }
 
 /// Panics if a slot's quads differ from what its item generates now.
@@ -2795,6 +3043,310 @@ fn push_polygon_quads<T: Copy>(
         i += 2;
     }
     quads
+}
+
+#[cfg(test)]
+mod kept_batch_tests {
+    use super::*;
+
+    const DRAW: DrawFunctionId = DrawFunctionId(0);
+
+    fn view() -> RetainedViewEntity {
+        RetainedViewEntity::new(
+            MainEntity::from(Entity::from_raw_u32(1).unwrap()),
+            None,
+            UI_CAMERA_SUBVIEW,
+        )
+    }
+
+    fn cameras() -> Vec<(Entity, UiCameraPhase)> {
+        vec![(
+            Entity::PLACEHOLDER,
+            Some((view(), CachedRenderPipelineId::INVALID)),
+        )]
+    }
+
+    fn node(x: f32, z_order: f32) -> ExtractedUiNode {
+        ExtractedUiNode {
+            z_order,
+            image: AssetId::default(),
+            clip: None,
+            item: ExtractedUiItem::Node {
+                color: LinearRgba::WHITE,
+                rect: Rect {
+                    min: Vec2::ZERO,
+                    max: Vec2::new(10., 10.),
+                },
+                atlas_scaling: None,
+                flip_x: false,
+                flip_y: false,
+                border_radius: ResolvedBorderRadius::ZERO,
+                border: BorderRect::ZERO,
+                node_type: NodeType::Rect,
+            },
+            transform: Affine2::from_translation(Vec2::new(x, 0.)),
+        }
+    }
+
+    fn not_ready_image() -> AssetId<Image> {
+        AssetId::Uuid {
+            uuid: bevy_asset::uuid::Uuid::from_u128(0x5eed),
+        }
+    }
+
+    fn ready(image: AssetId<Image>) -> bool {
+        image == AssetId::default()
+    }
+
+    /// Each phase item's key and batch, in order.
+    type Items = Vec<((Entity, MainEntity), Range<u32>, Option<u32>)>;
+
+    fn items(phases: &ViewSortedRenderPhases<TransparentUi>) -> Items {
+        phases[&view()]
+            .items
+            .iter()
+            .map(|(key, item)| (*key, item.batch_range.clone(), item.batch_index))
+            .collect()
+    }
+
+    struct Ui {
+        arena: UiVertexArena,
+        vertices: Vec<UiQuad>,
+        uploads: UiVertexUploads,
+        scratch: Vec<UiVertex>,
+        extracted: ExtractedUiNodes,
+        gpu_images: RenderAssets<GpuImage>,
+        phases: ViewSortedRenderPhases<TransparentUi>,
+        retained: RetainedUiPhase,
+        indices: Vec<u32>,
+        batches: Vec<UiBatch>,
+        next_entity: u32,
+    }
+
+    /// What one frame did.
+    #[derive(Debug, PartialEq)]
+    struct Frame {
+        /// Phase items added or removed.
+        queued: usize,
+        /// Whether the index pass ran.
+        built: bool,
+    }
+
+    impl Ui {
+        fn new() -> Self {
+            Self {
+                arena: UiVertexArena::default(),
+                vertices: Vec::new(),
+                uploads: UiVertexUploads::default(),
+                scratch: Vec::new(),
+                extracted: ExtractedUiNodes::default(),
+                gpu_images: RenderAssets::default(),
+                phases: ViewSortedRenderPhases::default(),
+                retained: RetainedUiPhase::default(),
+                indices: Vec::new(),
+                batches: Vec::new(),
+                next_entity: 1000,
+            }
+        }
+
+        fn extract(&mut self, main: u32, items: Vec<ExtractedUiNode>) {
+            let main = MainEntity::from(Entity::from_raw_u32(main).unwrap());
+            let mut sub = EntityIndexMap::default();
+            for item in items {
+                self.next_entity += 1;
+                sub.insert(Entity::from_raw_u32(self.next_entity).unwrap(), item);
+            }
+            self.extracted
+                .uinodes
+                .insert(main, (Entity::PLACEHOLDER, sub));
+            self.extracted.changed.insert(main);
+        }
+
+        fn remove(&mut self, main: u32) {
+            let main = MainEntity::from(Entity::from_raw_u32(main).unwrap());
+            self.extracted.uinodes.remove(&main);
+            self.extracted.changed.insert(main);
+        }
+
+        /// Runs one frame's queue, sort and prepare, as the render schedule
+        /// does, then checks the result against a fresh build.
+        fn frame(&mut self) -> Frame {
+            self.phases.prepare_for_new_frame(view());
+            let queued = self
+                .retained
+                .queue(cameras(), &self.extracted, &mut self.phases, DRAW);
+            for phase in self.phases.values_mut() {
+                phase.sort();
+            }
+
+            let mut to_place = self.extracted.changed.clone();
+            to_place.extend(self.arena.pending.iter().copied());
+            let rebuilt = self.arena.update(
+                &mut self.vertices,
+                &mut self.uploads,
+                &mut self.scratch,
+                &self.extracted,
+                &to_place,
+                &self.gpu_images,
+            );
+            self.retained
+                .check_batches(rebuilt || !to_place.is_empty(), &self.phases);
+            let built = self.retained.batches_stale;
+            if built {
+                let complete = build_ui_batches(
+                    &mut self.phases,
+                    &self.extracted,
+                    &self.arena.slots,
+                    ready,
+                    &mut self.indices,
+                    &mut self.batches,
+                );
+                self.retained.batches_stale = !complete;
+            } else {
+                verify_kept_ui_batches(
+                    &mut self.phases,
+                    &self.extracted,
+                    &self.arena.slots,
+                    ready,
+                    &self.indices,
+                    &self.batches,
+                );
+            }
+            self.extracted.changed.clear();
+            self.compare_with_a_fresh_build();
+            Frame { queued, built }
+        }
+
+        /// Panics unless the kept phase, batches and indices match those of a
+        /// frame queued and built from nothing.
+        fn compare_with_a_fresh_build(&self) {
+            let mut phases = ViewSortedRenderPhases::default();
+            phases.prepare_for_new_frame(view());
+            let mut retained = RetainedUiPhase::default();
+            retained.queue(cameras(), &self.extracted, &mut phases, DRAW);
+            for phase in phases.values_mut() {
+                phase.sort();
+            }
+            let mut indices = Vec::new();
+            let mut batches = Vec::new();
+            build_ui_batches(
+                &mut phases,
+                &self.extracted,
+                &self.arena.slots,
+                ready,
+                &mut indices,
+                &mut batches,
+            );
+            assert_eq!(items(&self.phases), items(&phases));
+            assert_eq!(self.batches, batches);
+            assert_eq!(self.indices, indices);
+        }
+    }
+
+    #[test]
+    fn a_still_frame_requeues_nothing_and_keeps_its_batches() {
+        let mut ui = Ui::new();
+        ui.extract(1, vec![node(0., 1.)]);
+        ui.extract(2, vec![node(20., 2.), node(30., 2.5)]);
+        assert_eq!(
+            ui.frame(),
+            Frame {
+                queued: 3,
+                built: true
+            }
+        );
+
+        for _ in 0..3 {
+            assert_eq!(
+                ui.frame(),
+                Frame {
+                    queued: 0,
+                    built: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_node_requeues_only_its_items_and_rebuilds() {
+        let mut ui = Ui::new();
+        for (main, x) in [(1, 0.), (2, 20.), (3, 40.)] {
+            ui.extract(main, vec![node(x, main as f32)]);
+        }
+        ui.frame();
+
+        ui.extract(2, vec![node(25., 2.)]);
+        assert_eq!(
+            ui.frame(),
+            Frame {
+                queued: 2,
+                built: true
+            }
+        );
+        assert_eq!(
+            ui.frame(),
+            Frame {
+                queued: 0,
+                built: false
+            }
+        );
+    }
+
+    #[test]
+    fn scripted_edits_keep_what_a_fresh_build_would_make() {
+        let mut ui = Ui::new();
+        for (main, x) in [(1, 0.), (2, 20.), (3, 40.), (4, 60.)] {
+            ui.extract(main, vec![node(x, main as f32)]);
+        }
+        ui.frame();
+
+        // Spawn a node with several items.
+        ui.extract(5, vec![node(80., 5.), node(85., 5.1), node(90., 5.2)]);
+        ui.frame();
+        ui.frame();
+
+        // Despawn one.
+        ui.remove(2);
+        ui.frame();
+
+        // Move a node to the bottom of the stack.
+        ui.extract(4, vec![node(60., 0.5)]);
+        ui.frame();
+
+        // Change a node's item count, as edited text does.
+        ui.extract(5, vec![node(80., 5.), node(85., 5.1)]);
+        ui.frame();
+
+        // Swap an image for one that is not on the GPU yet: the batches are
+        // built again on each frame until it is.
+        let mut textured = node(0., 1.);
+        textured.image = not_ready_image();
+        ui.extract(1, vec![textured]);
+        ui.frame();
+        assert!(ui.frame().built, "waiting on an image");
+        ui.extract(1, vec![node(0., 1.)]);
+        ui.frame();
+        assert!(!ui.frame().built);
+    }
+
+    #[test]
+    fn a_new_camera_phase_requeues_each_node() {
+        let mut ui = Ui::new();
+        ui.extract(1, vec![node(0., 1.)]);
+        ui.extract(2, vec![node(20., 2.)]);
+        ui.frame();
+
+        // A phase made afresh, as after the camera was inactive for a frame.
+        ui.phases.remove(&view());
+        assert_eq!(
+            ui.frame(),
+            Frame {
+                queued: 2,
+                built: true
+            }
+        );
+        assert!(!ui.frame().built);
+    }
 }
 
 #[cfg(test)]
