@@ -49,6 +49,9 @@ smallvec = { version = "1", default-features = false }
 default = ["bevy_ui_debug"]
 serialize = ["bevy_math/serialize", "bevy_platform/serialize"]
 bevy_ui_debug = []
+# In a build with debug assertions, checks on each frame that the vertices kept
+# for each UI item match what it would generate now. Slow; for tests.
+verify_retained_vertices = []
 
 [lints]
 workspace = true
